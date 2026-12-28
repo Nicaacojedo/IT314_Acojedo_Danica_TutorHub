@@ -15,30 +15,35 @@ import {
   KeyboardAvoidingView,
   Platform,
   RefreshControl,
+  FlatList,
 } from 'react-native';
 
 import type { Session } from '@supabase/supabase-js';
 import * as ImagePicker from 'expo-image-picker';
+import * as Notifications from 'expo-notifications';
+import * as Location from 'expo-location';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as FileSystem from 'expo-file-system/legacy';
 import { decode } from 'base64-arraybuffer';
 import { supabase } from './lib/supabase';
+import SessionCard from './src/components/SessionCard';
 
 // =====================================================
 // COLORS
 // =====================================================
 
 const C = {
-  navy: '#171B3A',
-  purple: '#6558D3',
-  light: '#EFEDFF',
-  bg: '#F6F7FC',
+  navy: '#20264A',
+  purple: '#6257D9',
+  light: '#F0EEFF',
+  bg: '#F5F6FB',
   white: '#FFFFFF',
-  text: '#202440',
-  muted: '#85899F',
-  green: '#159B70',
-  border: '#ECECF3',
-  red: '#D64C58',
+  text: '#252A45',
+  muted: '#858BA3',
+  green: '#159B83',
+  border: '#E8EAF2',
+  red: '#D65367',
 };
 
 type TutorSession = {
@@ -51,12 +56,15 @@ type TutorSession = {
   location: string;
   tutor_id: string;
   tutor: string;
+  latitude?: number | null;
+  longitude?: number | null;
 };
 
 type Booking = {
   id: string;
   session_id: string;
   status: string;
+  checked_in?: boolean;
 };
 
 const CATEGORIES = ['All', 'Math', 'Programming', 'Science', 'English'];
@@ -74,6 +82,10 @@ export default function App() {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [dateFilter, setDateFilter] = useState('');
+  const [timeFilter, setTimeFilter] = useState('');
 
   const user = session?.user;
 
@@ -85,6 +97,14 @@ export default function App() {
   const [profileAvatar, setProfileAvatar] = useState('');
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
+  const [darkMode, setDarkMode] = useState(false);
+  const [locationDistance, setLocationDistance] = useState<number | null>(null);
+  const [locationBusy, setLocationBusy] = useState(false);
+  const [locationGranted, setLocationGranted] = useState<boolean | null>(null);
+  const [notificationGranted, setNotificationGranted] = useState<boolean | null>(null);
+  const [reminders, setReminders] = useState<Record<string, string>>({});
+  useEffect(() => { AsyncStorage.getItem('tutorhub-reminders-v1').then(raw => { if (raw) setReminders(JSON.parse(raw) as Record<string, string>); }).catch(error => console.warn('Reminder restore:', error)); }, []);
+  const [checkInBusy, setCheckInBusy] = useState<string | null>(null);
 
   const displayName =
     profileName ||
@@ -101,10 +121,78 @@ export default function App() {
   // DATA
   const [sessions, setSessions] = useState<TutorSession[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [bookingHistory, setBookingHistory] = useState<Booking[]>([]);
+  const [reviewRating, setReviewRating] = useState('5');
+  const [reviewComment, setReviewComment] = useState('');
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [bookingLoading, setBookingLoading] = useState(false);
   const [bookingBusy, setBookingBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+
+  useEffect(() => {
+    AsyncStorage.getItem('tutorhub-theme-v1').then(value => {
+      if (value === 'dark') setDarkMode(true);
+    }).catch(error => console.warn('Theme restore:', error));
+  }, []);
+
+  const toggleTheme = async () => {
+    const next = !darkMode;
+    setDarkMode(next);
+    try { await AsyncStorage.setItem('tutorhub-theme-v1', next ? 'dark' : 'light'); }
+    catch (error) { console.warn('Theme save:', error); }
+  };
+
+  // Villanueva municipal-center reference point (approximate coordinates).
+  const VILLANUEVA_CENTER = { latitude: 8.5859, longitude: 124.7704 };
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([Location.getForegroundPermissionsAsync(), Notifications.getPermissionsAsync()])
+      .then(([locationPermission, notificationPermission]) => {
+        if (!active) return;
+        setLocationGranted(locationPermission.granted);
+        setNotificationGranted(notificationPermission.granted);
+      })
+      .catch(error => console.warn('Permission status:', error));
+    return () => { active = false; };
+  }, []);
+
+  const getDistanceToVillanueva = async () => {
+    setLocationBusy(true);
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      setLocationGranted(permission.granted);
+      if (!permission.granted) {
+        Alert.alert('Location Permission Needed', 'Allow location access while using TutorHub to calculate your distance from Villanueva, Misamis Oriental.');
+        return;
+      }
+      const position = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      const rad = (value: number) => value * Math.PI / 180;
+      const dLat = rad(VILLANUEVA_CENTER.latitude - position.coords.latitude);
+      const dLng = rad(VILLANUEVA_CENTER.longitude - position.coords.longitude);
+      const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(position.coords.latitude)) * Math.cos(rad(VILLANUEVA_CENTER.latitude)) * Math.sin(dLng / 2) ** 2;
+      const meters = 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      setLocationDistance(meters);
+    } catch (error) {
+      Alert.alert('Location Error', error instanceof Error ? error.message : 'Unable to get your current location.');
+    } finally {
+      setLocationBusy(false);
+    }
+  };
+
+  const enableNotifications = async () => {
+    try {
+      const permission = await Notifications.requestPermissionsAsync();
+      setNotificationGranted(permission.granted);
+      if (permission.granted) {
+        Alert.alert('Notifications Enabled', 'TutorHub can now send your session reminders.');
+      } else {
+        Alert.alert('Notifications Not Allowed', 'Enable notifications for TutorHub in your phone settings to receive session reminders.');
+      }
+    } catch (error) {
+      Alert.alert('Notification Error', error instanceof Error ? error.message : 'Unable to request notification permission.');
+    }
+  };
 
   // =====================================================
   // AUTH RESTORE
@@ -162,6 +250,11 @@ export default function App() {
       return;
     }
 
+    if (authMode === 'register' && password !== confirmPassword) {
+      Alert.alert('Password Mismatch', 'The passwords do not match.');
+      return;
+    }
+
     setAuthBusy(true);
 
     try {
@@ -200,8 +293,37 @@ export default function App() {
       }
 
       setPassword('');
+      setConfirmPassword('');
     } catch (error: any) {
       Alert.alert('Authentication Failed', error.message);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  // =====================================================
+  // FORGOT PASSWORD
+  // =====================================================
+
+  const handleForgotPassword = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (!cleanEmail) {
+      Alert.alert('Email Required', 'Enter your email address first.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail);
+      if (error) throw error;
+      Alert.alert(
+        'Password Reset Email Sent',
+        'Check your inbox for the password reset instructions.'
+      );
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Please try again.';
+      Alert.alert('Unable to Send Reset Email', message);
     } finally {
       setAuthBusy(false);
     }
@@ -229,6 +351,7 @@ export default function App() {
           setSelected(null);
           setSessions([]);
           setBookings([]);
+          setBookingHistory([]);
         },
       },
     ]);
@@ -332,27 +455,32 @@ export default function App() {
   // =====================================================
 
   
-const chooseProfilePhoto = async () => {
+const openProfilePhotoOptions = () => Alert.alert('Profile Photo', 'Choose how to update your photo.', [
+  { text: 'Take Photo', onPress: () => { void chooseProfilePhoto('camera'); } },
+  { text: 'Choose from Gallery', onPress: () => { void chooseProfilePhoto('library'); } },
+  { text: 'Cancel', style: 'cancel' },
+]);
+
+const chooseProfilePhoto = async (source: 'camera' | 'library' = 'library') => {
   if (!user || profileBusy) return;
 
   try {
-    const permission =
-      await ImagePicker.requestMediaLibraryPermissionsAsync();
-
-    if (!permission.granted) {
-      Alert.alert(
-        'Permission Required',
-        'Allow photo library access to upload your profile picture.'
-      );
-      return;
+    let result: ImagePicker.ImagePickerResult;
+    if (source === 'camera') {
+      const permission = await ImagePicker.requestCameraPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert('Camera Permission Required', 'Allow camera access in Settings to take a profile photo.');
+        return;
+      }
+      result = await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 1 });
+    } else {
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert('Permission Required', 'Allow photo library access to upload your profile picture.');
+        return;
+      }
+      result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 1 });
     }
-
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      allowsEditing: true,
-      aspect: [1, 1],
-      quality: 1,
-    });
 
     if (result.canceled || !result.assets?.length) return;
 
@@ -469,7 +597,9 @@ const chooseProfilePhoto = async () => {
           start_at,
           duration_minutes,
           location,
-          tutor_id
+          tutor_id,
+          latitude,
+          longitude
         `)
         .eq('status', 'published')
         .gte('start_at', new Date().toISOString())
@@ -505,6 +635,8 @@ const chooseProfilePhoto = async () => {
         location: item.location || 'To be announced',
         tutor_id: item.tutor_id,
         tutor: tutorNames[item.tutor_id] || 'Peer Tutor',
+        latitude: item.latitude ?? null,
+        longitude: item.longitude ?? null,
       }));
 
       setSessions(formatted);
@@ -537,13 +669,14 @@ const chooseProfilePhoto = async () => {
     try {
       const { data, error } = await supabase
         .from('bookings')
-        .select('id, session_id, status')
+        .select('id, session_id, status, checked_in')
         .eq('student_id', user.id)
-        .in('status', ['pending', 'confirmed']);
+        .order('created_at', { ascending: false });
 
       if (error) throw error;
-
-      setBookings(data || []);
+      const all = data || [];
+      setBookingHistory(all);
+      setBookings(all.filter(item => ['pending', 'confirmed'].includes(item.status)));
     } catch (error: any) {
       console.error('Bookings error:', error);
       Alert.alert('Bookings Error', error.message);
@@ -587,6 +720,20 @@ const chooseProfilePhoto = async () => {
       return;
     }
 
+    const candidate = sessions.find(item => item.id === sessionId);
+    const conflict = candidate ? findTimeConflict(candidate) : null;
+    if (conflict) {
+      Alert.alert('Schedule Conflict', `This session overlaps with ${conflict.title} (${formatTime(conflict.start_at)}). Book anyway?`, [
+        { text: 'Go Back', style: 'cancel' },
+        { text: 'Book Anyway', onPress: () => { void saveBooking(sessionId); } },
+      ]);
+      return;
+    }
+    await saveBooking(sessionId);
+  };
+
+  const saveBooking = async (sessionId: string) => {
+    if (!user || bookingBusy) return;
     setBookingBusy(true);
 
     try {
@@ -597,7 +744,7 @@ const chooseProfilePhoto = async () => {
           session_id: sessionId,
           status: 'pending',
         })
-        .select('id, session_id, status')
+        .select('id, session_id, status, checked_in')
         .single();
 
       if (error) throw error;
@@ -675,9 +822,15 @@ const chooseProfilePhoto = async () => {
         item.subject.toLowerCase().includes(query) ||
         item.tutor.toLowerCase().includes(query);
 
-      return categoryMatch && searchMatch;
+      const dateMatch = !dateFilter || item.start_at.slice(0, 10) === dateFilter.trim();
+      const hourMatch = !timeFilter || new Date(item.start_at).getHours().toString().padStart(2, '0') === timeFilter.trim().slice(0, 2);
+      return categoryMatch && searchMatch && dateMatch && hourMatch;
     });
-  }, [sessions, search, filter]);
+  }, [sessions, search, filter, dateFilter, timeFilter]);
+
+  const handleSessionPress = React.useCallback((sessionId: string) => {
+    setSelected(sessionId);
+  }, []);
 
   const bookedSessions = sessions.filter(item =>
     bookings.some(booking => booking.session_id === item.id)
@@ -691,8 +844,8 @@ const chooseProfilePhoto = async () => {
 
   const heading = (title: string, subtitle: string) => (
     <View style={{ marginBottom: 20 }}>
-      <Text style={s.pageTitle}>{title}</Text>
-      <Text style={s.subtitle}>{subtitle}</Text>
+      <Text style={[s.pageTitle, darkMode && { color: '#FFFFFF' }]}>{title}</Text>
+      <Text style={[s.subtitle, darkMode && { color: '#C6C9D8' }]}>{subtitle}</Text>
     </View>
   );
 
@@ -797,7 +950,7 @@ const chooseProfilePhoto = async () => {
                 {authMode === 'login' ? 'Welcome back!' : 'Create your account'}
               </Text>
 
-              <Text style={s.subtitle}>
+              <Text style={[s.subtitle, darkMode && { color: '#C6C9D8' }]}>
                 {authMode === 'login'
                   ? 'Log in to continue to TutorHub.'
                   : 'Register as a student to get started.'}
@@ -830,9 +983,28 @@ const chooseProfilePhoto = async () => {
                 placeholderTextColor={C.muted}
                 value={password}
                 onChangeText={setPassword}
-                secureTextEntry
+                secureTextEntry={!showPassword}
                 autoCapitalize="none"
               />
+              <Pressable onPress={() => setShowPassword(v => !v)} style={{ alignSelf: 'flex-end', marginBottom: 12 }}>
+                <Text style={s.switchAuthText}>{showPassword ? 'Hide password' : 'Show password'}</Text>
+              </Pressable>
+              {authMode === 'register' && (
+                <TextInput
+                  style={s.authInput}
+                  placeholder="Confirm password"
+                  placeholderTextColor={C.muted}
+                  value={confirmPassword}
+                  onChangeText={setConfirmPassword}
+                  secureTextEntry={!showPassword}
+                  autoCapitalize="none"
+                />
+              )}
+              {authMode === 'login' && (
+                <Pressable onPress={handleForgotPassword} disabled={authBusy} style={{ alignSelf: 'flex-end', marginBottom: 12 }}>
+                  <Text style={s.switchAuthText}>Forgot password?</Text>
+                </Pressable>
+              )}
 
               <Pressable
                 style={s.primary}
@@ -872,97 +1044,232 @@ const chooseProfilePhoto = async () => {
   // =====================================================
 
   const home = () => (
-    <ScrollView
+    <FlatList
+      data={visible}
+      keyExtractor={(item) => item.id}
       showsVerticalScrollIndicator={false}
+      contentContainerStyle={{ paddingBottom: 20 }}
       refreshControl={
-        <RefreshControl refreshing={refreshing} onRefresh={refreshData} />
-      }
-    >
-      <View style={s.hero}>
-        <Text style={s.eyebrow}>WELCOME TO TUTORHUB</Text>
-        <Text style={s.heroTitle}>Learn together.{"\n"}Grow together.</Text>
-        <Text style={s.heroSub}>
-          Find your study partner and reach your goals.
-        </Text>
-      </View>
-
-      <View style={s.stats}>
-        <View style={s.stat}>
-          <Text style={s.statNumber}>{bookings.length}</Text>
-          <Text style={s.muted}>Bookings</Text>
-        </View>
-        <View style={s.statLine} />
-        <View style={s.stat}>
-          <Text style={s.statNumber}>{sessions.length}</Text>
-          <Text style={s.muted}>Sessions</Text>
-        </View>
-        <View style={s.statLine} />
-        <View style={s.stat}>
-          <Text style={s.statNumber}>{CATEGORIES.length - 1}</Text>
-          <Text style={s.muted}>Subjects</Text>
-        </View>
-      </View>
-
-      <Text style={s.sectionTitle}>Find a Tutor</Text>
-      <Text style={s.muted}>
-        Discover learning opportunities on campus.
-      </Text>
-
-      <View style={s.search}>
-        <Text style={s.searchIcon}>⌕</Text>
-        <TextInput
-          style={s.input}
-          placeholder="Search subjects or tutors..."
-          placeholderTextColor={C.muted}
-          value={search}
-          onChangeText={setSearch}
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={refreshData}
+          colors={[C.purple]}
+          tintColor={C.purple}
         />
-        {search.length > 0 && (
-          <Pressable onPress={() => setSearch('')}>
-            <Text style={s.muted}>✕</Text>
-          </Pressable>
-        )}
-      </View>
-
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-        {CATEGORIES.map(category => (
-          <Pressable
-            key={category}
-            onPress={() => setFilter(category)}
-            style={[s.chip, filter === category && s.chipActive]}
-          >
-            <Text style={[
-              s.chipText,
-              filter === category && s.chipTextActive,
-            ]}>
-              {category}
+      }
+      ListHeaderComponent={
+        <View>
+          <View style={s.hero}>
+            <Text style={s.eyebrow}>WELCOME TO TUTORHUB</Text>
+            <Text style={s.heroTitle}>
+              Learn together.{"\n"}Grow together.
             </Text>
-          </Pressable>
-        ))}
-      </ScrollView>
+            <Text style={s.heroSub}>
+              Find your study partner and reach your goals.
+            </Text>
+          </View>
 
-      <View style={s.sectionRow}>
-        <Text style={s.sectionTitle}>Available Sessions</Text>
-        <Text style={s.muted}>{visible.length} found</Text>
-      </View>
+          <View style={[s.stats, darkMode && { backgroundColor: '#1C2038', borderColor: '#303454' }]}>
+            <View style={s.stat}>
+              <Text style={s.statNumber}>{bookings.length}</Text>
+              <Text style={s.muted}>Bookings</Text>
+            </View>
+            <View style={s.statLine} />
+            <View style={s.stat}>
+              <Text style={s.statNumber}>{sessions.length}</Text>
+              <Text style={s.muted}>Sessions</Text>
+            </View>
+            <View style={s.statLine} />
+            <View style={s.stat}>
+              <Text style={s.statNumber}>{CATEGORIES.length - 1}</Text>
+              <Text style={s.muted}>Subjects</Text>
+            </View>
+          </View>
 
-      {sessionsLoading ? (
-        <ActivityIndicator size="large" color={C.purple} />
-      ) : visible.length > 0 ? (
-        visible.map(card)
-      ) : (
-        <View style={s.empty}>
-          <Text style={s.emptyTitle}>No sessions found</Text>
+          <Text style={[s.sectionTitle, darkMode && { color: '#FFFFFF' }]}>Find a Tutor</Text>
           <Text style={s.muted}>
-            No upcoming published sessions available yet.
+            Discover learning opportunities on campus.
           </Text>
-          <Pressable style={s.outlineButton} onPress={refreshData}>
-            <Text style={s.outlineText}>Refresh Sessions</Text>
-          </Pressable>
+
+          <View style={s.search}>
+            <Text style={s.searchIcon}>⌕</Text>
+            <TextInput
+              style={s.input}
+              placeholder="Search subjects or tutors..."
+              placeholderTextColor={C.muted}
+              value={search}
+              onChangeText={setSearch}
+            />
+            {search.length > 0 && (
+              <Pressable onPress={() => setSearch('')}>
+                <Text style={s.muted}>✕</Text>
+              </Pressable>
+            )}
+          </View>
+
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+            <TextInput
+              style={[s.profileInput, { flex: 1, marginBottom: 8 }]}
+              placeholder="Filter date YYYY-MM-DD"
+              value={dateFilter}
+              onChangeText={setDateFilter}
+              autoCapitalize="none"
+            />
+            <TextInput
+              style={[s.profileInput, { flex: 1, marginBottom: 8 }]}
+              placeholder="Hour 08, 14..."
+              value={timeFilter}
+              onChangeText={setTimeFilter}
+              keyboardType="number-pad"
+              maxLength={2}
+            />
+          </View>
+
+          {(dateFilter || timeFilter) ? (
+            <Pressable
+              onPress={() => {
+                setDateFilter('');
+                setTimeFilter('');
+              }}
+            >
+              <Text style={s.switchAuthText}>
+                Clear date/time filters
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            {CATEGORIES.map(category => (
+              <Pressable
+                key={category}
+                onPress={() => setFilter(category)}
+                style={[
+                  s.chip,
+                  filter === category && s.chipActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    s.chipText,
+                    filter === category && s.chipTextActive,
+                  ]}
+                >
+                  {category}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+
+          <View style={s.sectionRow}>
+            <Text style={[s.sectionTitle, darkMode && { color: '#FFFFFF' }]}>Available Sessions</Text>
+            <Text style={s.muted}>
+              {visible.length} found
+            </Text>
+          </View>
         </View>
-      )}
-    </ScrollView>
+      }
+      renderItem={({ item }) => {
+        const isBooked = bookings.some(
+          booking => booking.session_id === item.id
+        );
+
+        return (
+          <SessionCard
+            session={item}
+            isBooked={isBooked}
+            onPress={handleSessionPress}
+          />
+        );
+      }}
+      ListEmptyComponent={
+        sessionsLoading ? undefined : (
+          <View style={s.empty}>
+            <Text style={s.emptyTitle}>
+              No sessions match your search.
+            </Text>
+            <Text style={s.muted}>
+              Try changing your search or category filter.
+            </Text>
+            <Pressable
+              style={s.outlineButton}
+              onPress={refreshData}
+            >
+              <Text style={s.outlineText}>Refresh Sessions</Text>
+            </Pressable>
+          </View>
+        )
+      }
+      ListFooterComponent={
+        sessionsLoading ? (
+          <ActivityIndicator
+            size="large"
+            color={C.purple}
+            style={{ marginVertical: 20 }}
+          />
+        ) : undefined
+      }
+    />
   );
+
+  const findTimeConflict = (candidate: TutorSession) => {
+    const start = new Date(candidate.start_at).getTime();
+    const end = start + candidate.duration_minutes * 60000;
+    return bookedSessions.find(other => {
+      if (other.id === candidate.id) return false;
+      const otherStart = new Date(other.start_at).getTime();
+      const otherEnd = otherStart + other.duration_minutes * 60000;
+      return new Date(other.start_at).toDateString() === new Date(candidate.start_at).toDateString() && start < otherEnd && end > otherStart;
+    }) || null;
+  };
+
+  const toggleReminder = async (item: TutorSession) => {
+    try {
+      const existing = reminders[item.id];
+      if (existing) {
+        await Notifications.cancelScheduledNotificationAsync(existing);
+        setReminders(previous => { const next = { ...previous }; delete next[item.id]; void AsyncStorage.setItem('tutorhub-reminders-v1', JSON.stringify(next)); return next; });
+        Alert.alert('Reminder Cancelled', 'Your session reminder was cancelled.');
+        return;
+      }
+      const permission = await Notifications.requestPermissionsAsync();
+      if (!permission.granted) { Alert.alert('Permission Required', 'Enable notifications to receive session reminders.'); return; }
+      const reminderDate = new Date(new Date(item.start_at).getTime() - 15 * 60 * 1000);
+      if (reminderDate.getTime() <= Date.now()) { Alert.alert('Reminder Unavailable', 'This session starts in less than 15 minutes or has already started.'); return; }
+      const id = await Notifications.scheduleNotificationAsync({
+        content: { title: `${item.subject} session starts soon`, body: `Your session is at ${item.location}.`, data: { sessionId: item.id } },
+        trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: reminderDate },
+      });
+      setReminders(previous => { const next = { ...previous, [item.id]: id }; void AsyncStorage.setItem('tutorhub-reminders-v1', JSON.stringify(next)); return next; });
+      Alert.alert('Reminder Set', 'You will receive a notification 15 minutes before your session.');
+    } catch (error) { Alert.alert('Reminder Error', error instanceof Error ? error.message : 'Unable to set reminder.'); }
+  };
+
+  const checkIn = async (item: TutorSession, booking: Booking) => {
+    if (item.latitude == null || item.longitude == null) {
+      Alert.alert('Check-in Unavailable', 'This session does not have campus GPS coordinates saved yet. Add latitude and longitude to this session in Supabase first.');
+      return;
+    }
+    const sessionLatitude = item.latitude;
+    const sessionLongitude = item.longitude;
+    if (sessionLatitude == null || sessionLongitude == null) return;
+    setCheckInBusy(booking.id);
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status !== 'granted') throw new Error('Location permission is required to check in.');
+      const position = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      const rad = (n: number) => n * Math.PI / 180;
+      const dLat = rad(sessionLatitude - position.coords.latitude);
+      const dLng = rad(sessionLongitude - position.coords.longitude);
+      const a = Math.sin(dLat/2)**2 + Math.cos(rad(position.coords.latitude))*Math.cos(rad(sessionLatitude))*Math.sin(dLng/2)**2;
+      const distance = 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+      if (distance > 200) throw new Error(`You are ${Math.round(distance)} meters away. Check-in is allowed within 200 meters.`);
+      const { error } = await supabase.from('bookings').update({ checked_in: true }).eq('id', booking.id).eq('student_id', user?.id);
+      if (error) throw error;
+      setBookings(previous => previous.map(value => value.id === booking.id ? { ...value, checked_in: true } : value));
+      Alert.alert('Check-in Successful', 'Your attendance has been recorded.');
+    } catch (error) { Alert.alert('Check-in Failed', error instanceof Error ? error.message : 'Unable to check in.'); }
+    finally { setCheckInBusy(null); }
+  };
 
   // =====================================================
   // BOOKINGS
@@ -977,7 +1284,7 @@ const chooseProfilePhoto = async () => {
     >
       {heading('My Bookings', 'Manage your reserved tutoring sessions.')}
 
-      <View style={s.bookingHero}>
+      <View style={[s.bookingHero, darkMode && { backgroundColor: '#1C2038' }]}>
         <Text style={s.bookingNumber}>{bookings.length}</Text>
         <View>
           <Text style={s.bookingTitle}>Reserved Sessions</Text>
@@ -994,6 +1301,13 @@ const chooseProfilePhoto = async () => {
           return (
             <View key={item.id}>
               {card(item)}
+              {booking && (
+                <View style={{ gap: 8, marginBottom: 10 }}>
+                  {findTimeConflict(item) && <Text style={{ color: C.red, fontWeight: '900' }}>⚠ Conflict: overlaps with {findTimeConflict(item)?.title}</Text>}
+                  {booking.checked_in ? <Text style={{ color: C.green, fontWeight: '900' }}>✓ Checked in</Text> : <Pressable style={s.primary} onPress={() => checkIn(item, booking)} disabled={checkInBusy === booking.id}><Text style={s.primaryText}>{checkInBusy === booking.id ? 'Checking in...' : 'Check In (within 200m)'}</Text></Pressable>}
+                  <Pressable style={s.outlineButton} onPress={() => toggleReminder(item)}><Text style={s.outlineText}>{reminders[item.id] ? 'Cancel Reminder' : 'Remind Me'}</Text></Pressable>
+                </View>
+              )}
               {booking && (
                 <Pressable
                   style={s.cancelButton}
@@ -1016,50 +1330,22 @@ const chooseProfilePhoto = async () => {
           </Pressable>
         </View>
       )}
-    </ScrollView>
-  );
 
-  // =====================================================
-  // PLANNER
-  // =====================================================
-
-  const planner = () => (
-    <ScrollView showsVerticalScrollIndicator={false}>
-      {heading('Study Planner', 'Organize your learning week.')}
-
-      <View style={s.hero}>
-        <Text style={s.eyebrow}>YOUR LEARNING JOURNEY</Text>
-        <Text style={s.heroTitle}>Small steps,{"\n"}big progress.</Text>
-        <Text style={s.heroSub}>Consistency makes learning easier.</Text>
-      </View>
-
-      <Text style={s.sectionTitle}>Your Booked Sessions</Text>
-
-      {bookedSessions.length > 0 ? (
-        bookedSessions.map(item => (
-          <View key={item.id} style={s.card}>
-            <Text style={s.cardTitle}>{item.title}</Text>
-            <Text style={s.muted}>{item.subject}</Text>
-            <Text style={s.muted}>{formatTime(item.start_at)}</Text>
-            <Text style={s.muted}>📍 {item.location}</Text>
-            <Text style={s.muted}>Tutor: {item.tutor}</Text>
+      <Text style={[s.sectionTitle, darkMode && { color: '#FFFFFF' }]}>Booking History</Text>
+      {bookingHistory.filter(b => !['pending', 'confirmed'].includes(b.status)).length === 0 ? (
+        <Text style={s.muted}>No cancelled or completed bookings yet.</Text>
+      ) : bookingHistory.filter(b => !['pending', 'confirmed'].includes(b.status)).map(b => {
+        const item = sessions.find(x => x.id === b.session_id);
+        return (
+          <View key={b.id} style={s.card}>
+            <Text style={s.cardTitle}>{item?.title || 'Session no longer available'}</Text>
+            <Text style={s.muted}>{item?.subject || 'Tutor session'}</Text>
+            <Text style={[s.cardAction, { color: b.status === 'completed' ? C.green : C.red }]}>
+              {b.status.toUpperCase()}
+            </Text>
           </View>
-        ))
-      ) : (
-        <View style={s.empty}>
-          <Text style={s.emptyTitle}>Your planner is empty</Text>
-          <Text style={s.muted}>
-            Book a session to add it to your planner.
-          </Text>
-        </View>
-      )}
-
-      <View style={s.tip}>
-        <Text style={s.tipTitle}>✦ Study Tip</Text>
-        <Text style={s.tipText}>
-          Try 25 minutes of focused studying followed by a short break.
-        </Text>
-      </View>
+        );
+      })}
     </ScrollView>
   );
 
@@ -1074,9 +1360,9 @@ const chooseProfilePhoto = async () => {
     >
       {heading('My Profile', 'Edit your student information and photo.')}
 
-      <View style={s.profileCard}>
+      <View style={[s.profileCard, darkMode && { backgroundColor: '#1C2038', borderColor: '#303454' }]}>
         <Pressable
-          onPress={chooseProfilePhoto}
+          onPress={openProfilePhotoOptions}
           disabled={profileBusy}
           style={s.photoPicker}
         >
@@ -1104,22 +1390,58 @@ const chooseProfilePhoto = async () => {
           </View>
         </Pressable>
 
-        <Pressable onPress={chooseProfilePhoto} disabled={profileBusy}>
-          <Text style={s.changePhotoText}>
-            {profileBusy ? 'Please wait...' : 'Change profile photo'}
-          </Text>
+        <Text style={[s.muted, { marginTop: 7 }]}>{user?.email}</Text>
+
+        <Pressable onPress={openProfilePhotoOptions} disabled={profileBusy}>
+          <Text style={s.changePhotoText}>{profileBusy ? 'Please wait...' : 'Take Photo / Change Photo'}</Text>
         </Pressable>
 
-        <Text style={s.profileName}>{displayName}</Text>
-        <Text style={s.muted}>{user?.email}</Text>
+        <Text style={[s.profileName, darkMode && { color: '#FFFFFF' }]}>{displayName}</Text>
         <Text style={s.studentBadge}>STUDENT ACCOUNT</Text>
       </View>
 
-      <Text style={s.sectionTitle}>Personal Information</Text>
+      <Pressable onPress={toggleTheme} style={[s.themeToggle, darkMode && { backgroundColor: '#303454' }]} accessibilityRole="switch" accessibilityState={{ checked: darkMode }}>
+        <Text style={[s.themeToggleText, darkMode && { color: '#FFFFFF' }]}>{darkMode ? '☀  Switch to Light Mode' : '☾  Switch to Dark Mode'}</Text>
+      </Pressable>
+
+      <View style={[s.permissionCard, darkMode && { backgroundColor: '#1C2038', borderColor: '#303454' }]}>
+        <Text style={[s.permissionHeading, darkMode && { color: '#FFFFFF' }]}>Location & Notifications</Text>
+        <Text style={[s.permissionDescription, darkMode && { color: '#B7BCD0' }]}>Allow these permissions to check your distance and receive session reminders.</Text>
+
+        <View style={s.permissionRow}>
+          <View style={s.permissionCopy}>
+            <Text style={[s.permissionTitle, darkMode && { color: '#FFFFFF' }]}>📍 Location access</Text>
+            <Text style={s.permissionStatus}>{locationGranted === null ? 'Not checked' : locationGranted ? 'Enabled' : 'Not allowed'}</Text>
+          </View>
+          <Pressable style={s.permissionButton} onPress={getDistanceToVillanueva} disabled={locationBusy}>
+            {locationBusy ? <ActivityIndicator color="#FFFFFF" size="small" /> : <Text style={s.permissionButtonText}>{locationGranted ? 'Update' : 'Allow'}</Text>}
+          </Pressable>
+        </View>
+
+        <View style={[s.permissionDivider, darkMode && { backgroundColor: '#303454' }]} />
+
+        <View style={s.permissionRow}>
+          <View style={s.permissionCopy}>
+            <Text style={[s.permissionTitle, darkMode && { color: '#FFFFFF' }]}>🔔 Notifications</Text>
+            <Text style={s.permissionStatus}>{notificationGranted === null ? 'Not checked' : notificationGranted ? 'Enabled' : 'Not allowed'}</Text>
+          </View>
+          <Pressable style={s.permissionButton} onPress={enableNotifications}>
+            <Text style={s.permissionButtonText}>{notificationGranted ? 'Enabled' : 'Allow'}</Text>
+          </Pressable>
+        </View>
+
+        <View style={[s.distancePanel, darkMode && { backgroundColor: '#252A45' }]}>
+          <Text style={[s.distanceLabel, darkMode && { color: '#B7BCD0' }]}>DISTANCE TO VILLANUEVA, MISAMIS ORIENTAL</Text>
+          <Text style={[s.distanceValue, darkMode && { color: '#FFFFFF' }]}>{locationDistance === null ? 'Not measured yet' : locationDistance >= 1000 ? `${(locationDistance / 1000).toFixed(2)} km` : `${Math.round(locationDistance)} m`}</Text>
+          <Text style={[s.distanceHint, darkMode && { color: '#AEB4CB' }]}>Straight-line distance from the municipal center. Not road distance.</Text>
+        </View>
+      </View>
+
+      <Text style={[s.sectionTitle, darkMode && { color: '#FFFFFF' }]}>Personal Information</Text>
 
       <Text style={s.fieldLabel}>Full Name</Text>
       <TextInput
-        style={s.profileInput}
+        style={[s.profileInput, darkMode && { backgroundColor: '#252A45', color: '#FFFFFF', borderColor: '#414765' }]}
         value={profileName}
         onChangeText={setProfileName}
         placeholder="Full name"
@@ -1127,14 +1449,14 @@ const chooseProfilePhoto = async () => {
 
       <Text style={s.fieldLabel}>Email Address</Text>
       <TextInput
-        style={[s.profileInput, s.readOnlyInput]}
+        style={[s.profileInput, s.readOnlyInput, darkMode && { backgroundColor: '#252A45', color: '#FFFFFF', borderColor: '#414765' }]}
         value={user?.email || ''}
         editable={false}
       />
 
       <Text style={s.fieldLabel}>Phone Number</Text>
       <TextInput
-        style={s.profileInput}
+        style={[s.profileInput, darkMode && { backgroundColor: '#252A45', color: '#FFFFFF', borderColor: '#414765' }]}
         value={profilePhone}
         onChangeText={setProfilePhone}
         placeholder="09XXXXXXXXX"
@@ -1143,7 +1465,7 @@ const chooseProfilePhoto = async () => {
 
       <Text style={s.fieldLabel}>Course / Program</Text>
       <TextInput
-        style={s.profileInput}
+        style={[s.profileInput, darkMode && { backgroundColor: '#252A45', color: '#FFFFFF', borderColor: '#414765' }]}
         value={profileCourse}
         onChangeText={setProfileCourse}
         placeholder="BS Information Technology"
@@ -1151,7 +1473,7 @@ const chooseProfilePhoto = async () => {
 
       <Text style={s.fieldLabel}>Year Level</Text>
       <TextInput
-        style={s.profileInput}
+        style={[s.profileInput, darkMode && { backgroundColor: '#252A45', color: '#FFFFFF', borderColor: '#414765' }]}
         value={profileYear}
         onChangeText={setProfileYear}
         placeholder="2nd Year"
@@ -1205,7 +1527,7 @@ const chooseProfilePhoto = async () => {
             'Improve your understanding through peer tutoring and guided learning.'}
         </Text>
 
-        <View style={s.detailCard}>
+        <View style={[s.detailCard, darkMode && { backgroundColor: '#1C2038', borderColor: '#303454' }]}>
           {[
             ['Tutor', item.tutor],
             ['Date and Time', formatTime(item.start_at)],
@@ -1246,8 +1568,6 @@ const chooseProfilePhoto = async () => {
     switch (tab) {
       case 'Bookings':
         return myBookings();
-      case 'Planner':
-        return planner();
       case 'Profile':
         return profile();
       default:
@@ -1260,10 +1580,10 @@ const chooseProfilePhoto = async () => {
   // =====================================================
 
   return (
-    <SafeAreaView style={s.safe}>
-      <StatusBar barStyle="light-content" />
+    <SafeAreaView style={[s.safe, darkMode && { backgroundColor: '#111426' }]}>
+      <StatusBar barStyle={darkMode ? 'light-content' : 'dark-content'} />
 
-      <View style={s.header}>
+      <View style={[s.header, darkMode && { backgroundColor: '#090D1C' }]}>
         <View>
           <Text style={s.logo}>
             Tutor<Text style={{ color: '#A69AFF' }}>Hub.</Text>
@@ -1276,14 +1596,13 @@ const chooseProfilePhoto = async () => {
         </View>
       </View>
 
-      <View style={s.content}>{screen()}</View>
+      <View style={[s.content, darkMode && { backgroundColor: '#111426' }]}>{screen()}</View>
 
       {selected === null && (
-        <View style={s.nav}>
+        <View style={[s.nav, darkMode && { backgroundColor: '#1C2038', borderTopColor: '#303454' }]}>
           {[
             ['Home', '⌂'],
             ['Bookings', '▣'],
-            ['Planner', '▦'],
             ['Profile', '♙'],
           ].map(([name, icon]) => (
             <Pressable
@@ -1323,6 +1642,22 @@ const chooseProfilePhoto = async () => {
 
 const s = StyleSheet.create({
   safe: { flex: 1, backgroundColor: C.bg },
+  themeToggle: { padding: 14, borderRadius: 12, backgroundColor: C.light, marginBottom: 18, alignItems: 'center' },
+  themeToggleText: { color: C.navy, fontWeight: '900' },
+  permissionCard: { backgroundColor: C.white, borderRadius: 18, borderWidth: 1, borderColor: C.border, padding: 17, marginBottom: 22, shadowColor: '#252A45', shadowOpacity: 0.05, shadowRadius: 12, shadowOffset: { width: 0, height: 5 }, elevation: 2 },
+  permissionHeading: { color: C.text, fontSize: 16, fontWeight: '900' },
+  permissionDescription: { color: C.muted, fontSize: 11, lineHeight: 17, marginTop: 5, marginBottom: 12 },
+  permissionRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 8 },
+  permissionCopy: { flex: 1, paddingRight: 10 },
+  permissionTitle: { color: C.text, fontSize: 12, fontWeight: '800' },
+  permissionStatus: { color: C.muted, fontSize: 10, marginTop: 4 },
+  permissionButton: { minWidth: 76, backgroundColor: C.purple, borderRadius: 10, paddingHorizontal: 15, paddingVertical: 10, alignItems: 'center', justifyContent: 'center' },
+  permissionButtonText: { color: C.white, fontSize: 11, fontWeight: '900' },
+  permissionDivider: { height: 1, backgroundColor: C.border, marginVertical: 4 },
+  distancePanel: { backgroundColor: '#F3F2FF', borderRadius: 13, padding: 14, marginTop: 10 },
+  distanceLabel: { color: C.purple, fontSize: 9, fontWeight: '900', letterSpacing: 0.6 },
+  distanceValue: { color: C.navy, fontSize: 25, fontWeight: '900', marginTop: 5 },
+  distanceHint: { color: C.muted, fontSize: 9, marginTop: 4 },
   center: { alignItems: 'center', justifyContent: 'center' },
 
   authContainer: {
@@ -1471,6 +1806,11 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderColor: C.border,
     marginBottom: 12,
+    shadowColor: '#252A45',
+    shadowOpacity: 0.035,
+    shadowRadius: 9,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 1,
   },
   cardTop: { flexDirection: 'row', alignItems: 'center' },
   subjectIcon: {
@@ -1593,6 +1933,13 @@ const s = StyleSheet.create({
     padding: 23,
     alignItems: 'center',
     marginBottom: 22,
+    borderWidth: 1,
+    borderColor: C.border,
+    shadowColor: '#252A45',
+    shadowOpacity: 0.05,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 5 },
+    elevation: 2,
   },
   profileAvatar: {
     width: 90,
